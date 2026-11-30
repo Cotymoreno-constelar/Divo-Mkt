@@ -1,0 +1,6 @@
+{
+  "name": "Divo Marketing Hub",
+  "description": "Centro interno de métricas de pauta, redes y calendario de contenidos para Divo Trajes y Divo Fem en Córdoba.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

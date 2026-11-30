@@ -1,8 +1,8 @@
 import 'dotenv/config';
-import express, {Request, Response} from 'express';
+import express from 'express';
+import type {Request, Response} from 'express';
 import fs from 'fs';
 import path from 'path';
-import {createServer as createViteServer} from 'vite';
 import {createInitialSeedState, WINDSOR_CONNECTOR_SCHEMAS} from './src/data/seedData.ts';
 import type {
   AdCampaignRow,
@@ -22,8 +22,17 @@ import type {
   WindsorConnectorId,
 } from './src/types.ts';
 
-const PORT = 3000;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const PORT = Number(process.env.PORT) || 3000;
+const PREFERRED_DATA_DIR = path.resolve(process.cwd(), 'data');
+let DATA_DIR = PREFERRED_DATA_DIR;
+try {
+  if (!fs.existsSync(PREFERRED_DATA_DIR)) {
+    fs.mkdirSync(PREFERRED_DATA_DIR, {recursive: true});
+  }
+  fs.accessSync(PREFERRED_DATA_DIR, fs.constants.W_OK);
+} catch {
+  DATA_DIR = path.resolve('/tmp', 'divo-data');
+}
 const STORE_PATH = path.resolve(DATA_DIR, 'divo-store.json');
 
 const ALLOWED_CONNECTORS = new Set<WindsorConnectorId>([
@@ -1277,7 +1286,12 @@ async function startServer(): Promise<void> {
     });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start';
+
+  if (!isProduction) {
+    const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {middlewareMode: true},
       appType: 'spa',

@@ -7,6 +7,7 @@ import {
   Branch,
   Brand,
 } from './types';
+import {createInitialSeedState} from './data/seedData';
 import {MetricsTab} from './components/MetricsTab';
 import {ContentTab} from './components/ContentTab';
 import {PostModal} from './components/PostModal';
@@ -22,10 +23,35 @@ const ROLES: TeamRole[] = [
   'Asesora en Línea',
 ];
 
+const LOCAL_CACHE_KEY = 'divo_hub_cache_v1';
+
+function readLocalFallbackState(): DivoAppState {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as DivoAppState;
+      if (parsed && Array.isArray(parsed.posts) && Array.isArray(parsed.campaigns)) {
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return createInitialSeedState();
+}
+
+function writeLocalFallbackState(next: DivoAppState): void {
+  try {
+    window.localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export default function App() {
   const [state, setState] = useState<DivoAppState | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState('');
+  const [serverOfflineNotice, setServerOfflineNotice] = useState(false);
   const [activeTab, setActiveTab] = useState<MainTab>('metricas');
   const [activeRole, setActiveRole] = useState<TeamRole>('Dirección de Marketing');
 
@@ -40,18 +66,25 @@ export default function App() {
   const [mastermetricsToken, setMastermetricsToken] = useState('');
   const [windsorApiKey, setWindsorApiKey] = useState('');
 
-  const fetchState = useCallback(async () => {
+  const fetchState = useCallback(async (attempt = 0): Promise<void> => {
     try {
-      const resp = await fetch('/api/state');
-      if (!resp.ok) throw new Error('No se pudo cargar el tablero compartido.');
+      const resp = await fetch('/api/state', {cache: 'no-store'});
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok || !contentType.includes('application/json')) {
+        throw new Error('Respuesta no disponible del servidor compartido.');
+      }
       const data = (await resp.json()) as DivoAppState;
       setState(data);
-      setLoadError('');
-    } catch (err) {
-      setLoadError(
-        err instanceof Error ? err.message : 'Error de conexión con el servidor.'
-      );
-    } finally {
+      writeLocalFallbackState(data);
+      setServerOfflineNotice(false);
+      setLoading(false);
+    } catch {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 500 : 1200));
+        return fetchState(attempt + 1);
+      }
+      setState((prev) => prev || readLocalFallbackState());
+      setServerOfflineNotice(true);
       setLoading(false);
     }
   }, []);
@@ -76,37 +109,107 @@ export default function App() {
     };
   }, [fetchState]);
 
-  const handleSavePost = async (payload: Partial<ContentPost>, existingId?: string) => {
-    const url = existingId ? `/api/posts/${existingId}` : '/api/posts';
-    const method = existingId ? 'PATCH' : 'POST';
-    const resp = await fetch(url, {
-      method,
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
+  const applyLocalMutation = (updater: (prev: DivoAppState) => DivoAppState) => {
+    setState((prev) => {
+      const base = prev || readLocalFallbackState();
+      const next = {...updater(base), lastModifiedAt: new Date().toISOString()};
+      writeLocalFallbackState(next);
+      return next;
     });
-    const json = await resp.json();
-    if (!resp.ok) {
-      throw new Error(json.error || 'No se pudo guardar la publicación.');
+  };
+
+  const handleSavePost = async (payload: Partial<ContentPost>, existingId?: string) => {
+    try {
+      const url = existingId ? `/api/posts/${existingId}` : '/api/posts';
+      const method = existingId ? 'PATCH' : 'POST';
+      const resp = await fetch(url, {
+        method,
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('offline');
+      }
+      const json = await resp.json();
+      if (!resp.ok) {
+        throw new Error(json.error || 'No se pudo guardar la publicación.');
+      }
+      await fetchState();
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'offline' && !err.message.includes('Failed to fetch')) {
+        throw err;
+      }
+      applyLocalMutation((prev) => {
+        if (existingId) {
+          return {
+            ...prev,
+            posts: prev.posts.map((p) =>
+              p.id === existingId
+                ? {...p, ...payload, updatedAt: new Date().toISOString()}
+                : p
+            ),
+          };
+        }
+        const created: ContentPost = {
+          id: `post-${Date.now()}`,
+          fecha: payload.fecha || '2026-11-30',
+          marca: payload.marca || 'Divo Trajes',
+          red: payload.red || 'Instagram',
+          formato: payload.formato || 'Reel',
+          segmento: payload.segmento || 'Egresados',
+          titulo: payload.titulo || 'Nueva publicación',
+          copy: payload.copy || '',
+          linkPieza: payload.linkPieza || '',
+          responsable: payload.responsable || activeRole,
+          estado: payload.estado || 'Idea',
+          linkedMediaId: payload.linkedMediaId,
+          updatedAt: new Date().toISOString(),
+          updatedBy: activeRole,
+        };
+        return {...prev, posts: [created, ...prev.posts]};
+      });
     }
-    await fetchState();
   };
 
   const handleMoveStatus = async (postId: string, newStatus: ContentStatus) => {
-    const resp = await fetch(`/api/posts/${postId}`, {
-      method: 'PATCH',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({estado: newStatus, updatedBy: activeRole}),
-    });
-    if (resp.ok) {
-      await fetchState();
+    try {
+      const resp = await fetch(`/api/posts/${postId}`, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({estado: newStatus, updatedBy: activeRole}),
+      });
+      if (resp.ok && (resp.headers.get('content-type') || '').includes('application/json')) {
+        await fetchState();
+        return;
+      }
+    } catch {
+      // fall through to local update
     }
+    applyLocalMutation((prev) => ({
+      ...prev,
+      posts: prev.posts.map((p) =>
+        p.id === postId
+          ? {...p, estado: newStatus, updatedBy: activeRole, updatedAt: new Date().toISOString()}
+          : p
+      ),
+    }));
   };
 
   const handleDeletePost = async (id: string) => {
-    const resp = await fetch(`/api/posts/${id}`, {method: 'DELETE'});
-    if (resp.ok) {
-      await fetchState();
+    try {
+      const resp = await fetch(`/api/posts/${id}`, {method: 'DELETE'});
+      if (resp.ok) {
+        await fetchState();
+        return;
+      }
+    } catch {
+      // fall through
     }
+    applyLocalMutation((prev) => ({
+      ...prev,
+      posts: prev.posts.filter((p) => p.id !== id),
+    }));
   };
 
   const handleSaveManualEntry = async (entry: {
@@ -119,35 +222,76 @@ export default function App() {
     loadedBy: string;
     notes?: string;
   }) => {
-    const resp = await fetch('/api/manual-entries', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(entry),
-    });
-    const json = await resp.json();
-    if (!resp.ok) throw new Error(json.error || 'Error guardando carga semanal.');
-    await fetchState();
+    try {
+      const resp = await fetch('/api/manual-entries', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(entry),
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const json = await resp.json();
+        if (!resp.ok) throw new Error(json.error || 'Error guardando carga semanal.');
+        await fetchState();
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && !err.message.includes('Failed to fetch')) {
+        throw err;
+      }
+    }
+    const now = new Date().toISOString();
+    applyLocalMutation((prev) => ({
+      ...prev,
+      manualEntries: [
+        {
+          id: `man-${Date.now()}`,
+          ...entry,
+          updatedAt: now,
+          origin: 'manual_owl',
+        },
+        ...prev.manualEntries,
+      ],
+    }));
   };
 
   const handleDeleteManualEntry = async (id: string) => {
-    const resp = await fetch(`/api/manual-entries/${id}`, {method: 'DELETE'});
-    if (resp.ok) {
-      await fetchState();
+    try {
+      const resp = await fetch(`/api/manual-entries/${id}`, {method: 'DELETE'});
+      if (resp.ok) {
+        await fetchState();
+        return;
+      }
+    } catch {
+      // fall through
     }
+    applyLocalMutation((prev) => ({
+      ...prev,
+      manualEntries: prev.manualEntries.filter((e) => e.id !== id),
+    }));
   };
 
   const handleUpdateGoals = async (
     monthlyOrdersTarget: number,
     avgTicketTargetArs: number
   ) => {
-    const resp = await fetch('/api/goals', {
-      method: 'PATCH',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({monthlyOrdersTarget, avgTicketTargetArs}),
-    });
-    if (resp.ok) {
-      await fetchState();
+    try {
+      const resp = await fetch('/api/goals', {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({monthlyOrdersTarget, avgTicketTargetArs}),
+      });
+      if (resp.ok) {
+        await fetchState();
+        return;
+      }
+    } catch {
+      // fall through
     }
+    applyLocalMutation((prev) => ({
+      ...prev,
+      commercialGoals: {monthlyOrdersTarget, avgTicketTargetArs},
+    }));
   };
 
   return (
@@ -299,9 +443,21 @@ export default function App() {
           </div>
         )}
 
-        {!loading && loadError && (
-          <div className="bg-[#FDF7F6] border border-[#C94A38]/40 rounded-xl p-6 text-sm text-[#B53726]">
-            {loadError}
+        {!loading && serverOfflineNotice && (
+          <div className="mb-5 bg-[#FDF7F6] border border-[#C94A38]/40 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#B53726]">
+            <span>
+              No se pudo conectar con el servidor compartido en este momento. Estás viendo una copia local temporal.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                fetchState(0);
+              }}
+              className="px-3 py-1.5 font-medium bg-[#111111] text-white rounded-lg hover:bg-[#2B2926] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Reintentar conexión
+            </button>
           </div>
         )}
 

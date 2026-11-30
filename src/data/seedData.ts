@@ -1,8 +1,8 @@
-import {
+import type {
   ConnectorSchemaInfo,
   DivoAppState,
   KeyDateEvent,
-} from '../types';
+} from '../types.ts';
 
 export const WINDSOR_CONNECTOR_SCHEMAS: Record<string, ConnectorSchemaInfo> = {
   facebook: {

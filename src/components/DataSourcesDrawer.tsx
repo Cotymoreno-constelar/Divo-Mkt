@@ -15,6 +15,7 @@ import {WINDSOR_CONNECTOR_SCHEMAS} from '../data/seedData';
 import type {
   Branch,
   Brand,
+  DataOrigin,
   DivoAppState,
   MasterMetricsToolInfo,
   Segment,
@@ -29,6 +30,13 @@ import {
   originLabel,
 } from '../utils/formatters';
 import {parseAdsSpreadsheetFile, type ParsedImportRow} from '../utils/fileImport';
+import {
+  callMasterMetrics,
+  importAdsRowsClient,
+  inspectMasterMetrics,
+  inspectWindsorFields,
+  syncWindsorConnectors,
+} from '../utils/connectorClient';
 
 interface DataSourcesDrawerProps {
   isOpen: boolean;
@@ -39,6 +47,11 @@ interface DataSourcesDrawerProps {
   onChangeWindsorApiKey: (key: string) => void;
   onClose: () => void;
   onRefreshState: () => Promise<void>;
+  onApplyLocalData: (
+    patch: Partial<DivoAppState>,
+    sourceUpdates?: Array<{id: string; origin: DataOrigin; count: number; fileName?: string}>
+  ) => void;
+  onResetExamples: () => Promise<void>;
 }
 
 const CONNECTORS_LIST: WindsorConnectorId[] = [
@@ -60,6 +73,8 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
   onChangeWindsorApiKey,
   onClose,
   onRefreshState,
+  onApplyLocalData,
+  onResetExamples,
 }) => {
   const [activeMode, setActiveMode] = useState<'mastermetrics' | 'windsor' | 'csv'>(
     'mastermetrics'
@@ -99,46 +114,30 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
 
   if (!isOpen) return null;
 
-  const inspectMasterMetrics = async () => {
+  const handleInspectMasterMetrics = async () => {
     setMmInspecting(true);
     setStatusMessage(null);
     try {
-      const resp = await fetch('/api/mastermetrics/inspect', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(mastermetricsToken ? {'x-mastermetrics-token': mastermetricsToken} : {}),
-        },
-        body: JSON.stringify({}),
-      });
-      const json = await resp.json();
-      if (!resp.ok) {
-        setStatusMessage({
-          type: 'error',
-          text: json.error || 'No se pudo conectar con Master Metrics.',
-        });
-      } else {
-        const tools = (json.tools || []) as MasterMetricsToolInfo[];
-        setMmTools(tools);
-        if (tools.length > 0 && !mmSelectedTool) {
-          setMmSelectedTool(tools[0].name);
-        }
-        setStatusMessage({
-          type: 'ok',
-          text: `Conexión exitosa con Master Metrics (${json.toolsCount} herramientas descubiertas en vivo).`,
-        });
+      const {tools, viaDirect} = await inspectMasterMetrics(mastermetricsToken);
+      setMmTools(tools);
+      if (tools.length > 0 && !mmSelectedTool) {
+        setMmSelectedTool(tools[0].name);
       }
+      setStatusMessage({
+        type: 'ok',
+        text: `Conexión exitosa con Master Metrics${viaDirect ? ' (directo desde tu navegador)' : ''}: ${tools.length} herramientas descubiertas.`,
+      });
     } catch (err) {
       setStatusMessage({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Error de red conectando con Master Metrics.',
+        text: err instanceof Error ? err.message : 'No se pudo conectar con Master Metrics.',
       });
     } finally {
       setMmInspecting(false);
     }
   };
 
-  const runMasterMetricsTool = async (toolNameOverride?: string) => {
+  const handleRunMasterMetricsTool = async (toolNameOverride?: string) => {
     const toolToRun = toolNameOverride || mmSelectedTool;
     if (!toolToRun) return;
     let parsedArgs: Record<string, unknown> = {};
@@ -155,134 +154,121 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
     setMmRunningTool(true);
     setStatusMessage(null);
     try {
-      const resp = await fetch('/api/mastermetrics/call', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(mastermetricsToken ? {'x-mastermetrics-token': mastermetricsToken} : {}),
-        },
-        body: JSON.stringify({
-          toolName: toolToRun,
-          args: parsedArgs,
-          targetChannel: mmTargetChannel,
-        }),
+      const res = await callMasterMetrics({
+        token: mastermetricsToken,
+        toolName: toolToRun,
+        args: parsedArgs,
+        targetChannel: mmTargetChannel,
       });
-      const json = await resp.json();
-      if (!resp.ok) {
-        setStatusMessage({
-          type: 'error',
-          text: json.error || 'Error ejecutando la consulta en Master Metrics.',
-        });
-      } else {
-        setMmLastOutput({
-          discoveredKeys: json.discoveredKeys || [],
-          sampleRows: json.sampleRows || [],
-          rawText:
-            (!json.sampleRows || json.sampleRows.length === 0) && json.rawResult
-              ? JSON.stringify(json.rawResult, null, 2).slice(0, 1800)
-              : undefined,
-        });
-        setStatusMessage({
-          type: 'ok',
-          text:
-            json.importedCount > 0
-              ? `Master Metrics devolvió ${json.rowsCount} filas y se importaron ${json.importedCount} al tablero.`
-              : `Consulta "${toolToRun}" completada (${json.rowsCount} filas inspeccionadas).`,
-        });
-        if (json.importedCount > 0) {
-          await onRefreshState();
-        }
+      setMmLastOutput({
+        discoveredKeys: res.discoveredKeys || [],
+        sampleRows: res.sampleRows || [],
+        rawText:
+          (!res.sampleRows || res.sampleRows.length === 0) && res.rawResult
+            ? JSON.stringify(res.rawResult, null, 2).slice(0, 1800)
+            : undefined,
+      });
+
+      if (res.viaDirect && res.mappedCampaigns && res.mappedCampaigns.length > 0) {
+        const metaCount = res.mappedCampaigns.filter((c) => c.channel === 'meta_ads').length;
+        const googleCount = res.mappedCampaigns.filter((c) => c.channel === 'google_ads').length;
+        const updates: Array<{id: string; origin: DataOrigin; count: number}> = [];
+        if (metaCount > 0) updates.push({id: 'facebook', origin: 'mastermetrics_live', count: metaCount});
+        if (googleCount > 0) updates.push({id: 'google_ads', origin: 'mastermetrics_live', count: googleCount});
+        onApplyLocalData({campaigns: res.mappedCampaigns}, updates);
+      } else if (!res.viaDirect && res.importedCount > 0) {
+        await onRefreshState();
       }
+
+      setStatusMessage({
+        type: 'ok',
+        text:
+          res.importedCount > 0
+            ? `Master Metrics devolvió ${res.rowsCount} filas y se importaron ${res.importedCount} al tablero.`
+            : `Consulta "${toolToRun}" completada (${res.rowsCount} filas inspeccionadas).`,
+      });
     } catch (err) {
       setStatusMessage({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Error de red ejecutando Master Metrics.',
+        text: err instanceof Error ? err.message : 'Error ejecutando la consulta en Master Metrics.',
       });
     } finally {
       setMmRunningTool(false);
     }
   };
 
-  const inspectConnectorFields = async (connector: WindsorConnectorId) => {
+  const handleInspectWindsor = async (connector: WindsorConnectorId) => {
     setInspectingConnector(connector);
     setStatusMessage(null);
     try {
-      const resp = await fetch(`/api/windsor/fields?connector=${connector}`, {
-        headers: windsorApiKey ? {'x-windsor-api-key': windsorApiKey} : {},
+      const res = await inspectWindsorFields(windsorApiKey, connector);
+      const discovered =
+        res.discoveredFields.length > 0
+          ? res.discoveredFields
+          : WINDSOR_CONNECTOR_SCHEMAS[connector].verifiedFields;
+      setInspectedFieldsPreview({connector, fields: discovered});
+      setStatusMessage({
+        type: 'ok',
+        text: `Esquema inspeccionado en Windsor.ai (${connector}): ${discovered.length} campos disponibles.`,
       });
-      const json = await resp.json();
-      if (!resp.ok) {
-        setStatusMessage({
-          type: 'error',
-          text: json.error || 'No se pudieron consultar los campos de Windsor.ai.',
-        });
-        if (json.verifiedSchema?.verifiedFields) {
-          setInspectedFieldsPreview({
-            connector,
-            fields: json.verifiedSchema.verifiedFields,
-          });
-        }
-      } else {
-        const discovered: string[] =
-          json.discoveredFields && json.discoveredFields.length > 0
-            ? json.discoveredFields
-            : json.verifiedSchema?.verifiedFields || [];
-        setInspectedFieldsPreview({connector, fields: discovered});
-        setStatusMessage({
-          type: 'ok',
-          text: `Esquema inspeccionado en Windsor.ai (${connector}): ${discovered.length} campos disponibles.`,
-        });
-        await onRefreshState();
-      }
+      if (!res.viaDirect) await onRefreshState();
     } catch (err) {
       setStatusMessage({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Error de conexión inspeccionando campos.',
+        text: err instanceof Error ? err.message : 'No se pudieron consultar los campos de Windsor.ai.',
+      });
+      setInspectedFieldsPreview({
+        connector,
+        fields: WINDSOR_CONNECTOR_SCHEMAS[connector].verifiedFields,
       });
     } finally {
       setInspectingConnector(null);
     }
   };
 
-  const syncWindsor = async (connectors: WindsorConnectorId[]) => {
+  const handleSyncWindsor = async (connectors: WindsorConnectorId[]) => {
     setSyncingConnector(connectors.length > 1 ? 'all' : connectors[0]);
     setStatusMessage(null);
     try {
-      const resp = await fetch('/api/windsor/sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(windsorApiKey ? {'x-windsor-api-key': windsorApiKey} : {}),
-        },
-        body: JSON.stringify({connectors, datePreset}),
+      const res = await syncWindsorConnectors({
+        apiKey: windsorApiKey,
+        connectors,
+        datePreset,
       });
-      const json = await resp.json();
-      if (!resp.ok) {
-        setStatusMessage({
-          type: 'error',
-          text: json.error || 'Error sincronizando con Windsor.ai.',
-        });
-      } else {
-        const summary = Object.entries(
-          json.results as Record<string, {ok: boolean; count: number; error?: string}>
-        )
-          .map(([k, v]) =>
-            v.ok ? `${k}: ${v.count} filas` : `${k}: error (${v.error})`
-          )
-          .join(' · ');
-        const anyOk = Object.values(
-          json.results as Record<string, {ok: boolean}>
-        ).some((r) => r.ok);
-        setStatusMessage({
-          type: anyOk ? 'ok' : 'error',
-          text: summary || 'Sincronización finalizada.',
-        });
+      if (res.viaDirect && res.localPatch) {
+        const updates: Array<{id: string; origin: DataOrigin; count: number}> = [];
+        if (res.localPatch.campaigns) {
+          const mc = res.localPatch.campaigns.filter((c) => c.channel === 'meta_ads').length;
+          const gc = res.localPatch.campaigns.filter((c) => c.channel === 'google_ads').length;
+          if (mc > 0) updates.push({id: 'facebook', origin: 'windsor_live', count: mc});
+          if (gc > 0) updates.push({id: 'google_ads', origin: 'windsor_live', count: gc});
+        }
+        if (res.localPatch.organicAccounts) {
+          updates.push({
+            id: 'instagram',
+            origin: 'windsor_live',
+            count: res.localPatch.organicAccounts.length,
+          });
+        }
+        if (res.localPatch.gbpBranches) {
+          updates.push({
+            id: 'google_my_business',
+            origin: 'windsor_live',
+            count: res.localPatch.gbpBranches.length,
+          });
+        }
+        onApplyLocalData(res.localPatch, updates);
+      } else if (!res.viaDirect) {
         await onRefreshState();
       }
+      setStatusMessage({
+        type: res.anyOk ? 'ok' : 'error',
+        text: res.summaryText,
+      });
     } catch (err) {
       setStatusMessage({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Error de red con Windsor.ai.',
+        text: err instanceof Error ? err.message : 'Error sincronizando con Windsor.ai.',
       });
     } finally {
       setSyncingConnector(null);
@@ -315,27 +301,26 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
     setImportingCsv(true);
     setStatusMessage(null);
     try {
-      const resp = await fetch('/api/import-ads', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          channel: uploadChannel,
-          fileName: uploadedFileName,
-          rows: parsedRows,
-        }),
+      const res = await importAdsRowsClient({
+        channel: uploadChannel,
+        fileName: uploadedFileName,
+        rows: parsedRows,
       });
-      const json = await resp.json();
-      if (!resp.ok) {
-        setStatusMessage({type: 'error', text: json.error || 'Error importando datos.'});
+      if (res.viaDirect && res.mappedCampaigns) {
+        const sourceId = uploadChannel === 'meta_ads' ? 'facebook' : 'google_ads';
+        onApplyLocalData(
+          {campaigns: res.mappedCampaigns},
+          [{id: sourceId, origin: 'csv_excel', count: res.importedCount, fileName: uploadedFileName}]
+        );
       } else {
-        setStatusMessage({
-          type: 'ok',
-          text: `Importadas ${json.importedCount} filas reales en ${uploadChannel === 'meta_ads' ? 'Meta Ads' : 'Google Ads'}.`,
-        });
-        setParsedRows([]);
-        setUploadedFileName('');
         await onRefreshState();
       }
+      setStatusMessage({
+        type: 'ok',
+        text: `Importadas ${res.importedCount} filas reales en ${uploadChannel === 'meta_ads' ? 'Meta Ads' : 'Google Ads'}.`,
+      });
+      setParsedRows([]);
+      setUploadedFileName('');
     } catch (err) {
       setStatusMessage({
         type: 'error',
@@ -347,8 +332,7 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
   };
 
   const restoreExamples = async () => {
-    await fetch('/api/reset-examples', {method: 'POST'});
-    await onRefreshState();
+    await onResetExamples();
     setStatusMessage({
       type: 'ok',
       text: 'Se restauraron los datos de ejemplo en métricas (tu calendario y cargas semanales Owl se mantienen).',
@@ -470,13 +454,11 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
                   <button
                     type="button"
                     disabled={mmInspecting}
-                    onClick={inspectMasterMetrics}
+                    onClick={handleInspectMasterMetrics}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#111111] text-white rounded-lg hover:bg-[#2B2926] disabled:opacity-50 cursor-pointer"
                   >
                     <SearchCode className="w-3.5 h-3.5 text-[#D4B468]" />
-                    {mmInspecting
-                      ? 'Conectando...'
-                      : 'Inspeccionar Master Metrics'}
+                    {mmInspecting ? 'Conectando...' : 'Inspeccionar Master Metrics'}
                   </button>
                 </div>
               </div>
@@ -560,7 +542,7 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
                   <button
                     type="button"
                     disabled={mmRunningTool}
-                    onClick={() => runMasterMetricsTool()}
+                    onClick={() => handleRunMasterMetricsTool()}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#111111] text-white rounded-lg hover:bg-[#2B2926] disabled:opacity-50 cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5 text-[#D4B468]" />
@@ -639,7 +621,7 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
                   <button
                     type="button"
                     disabled={syncingConnector !== null}
-                    onClick={() => syncWindsor(CONNECTORS_LIST)}
+                    onClick={() => handleSyncWindsor(CONNECTORS_LIST)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#111111] text-white rounded-lg hover:bg-[#2B2926] disabled:opacity-50 cursor-pointer"
                   >
                     <RefreshCw
@@ -690,7 +672,7 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
                           type="button"
-                          onClick={() => inspectConnectorFields(cid)}
+                          onClick={() => handleInspectWindsor(cid)}
                           disabled={inspectingConnector !== null}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#E5E0D8] rounded-lg hover:border-[#B08A38] text-[#111111] cursor-pointer"
                         >
@@ -701,7 +683,7 @@ export const DataSourcesDrawer: React.FC<DataSourcesDrawerProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => syncWindsor([cid])}
+                          onClick={() => handleSyncWindsor([cid])}
                           disabled={syncingConnector !== null}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#F6F1E5] hover:bg-[#EDE4CF] text-[#111111] border border-[#E2D5B5] rounded-lg cursor-pointer"
                         >

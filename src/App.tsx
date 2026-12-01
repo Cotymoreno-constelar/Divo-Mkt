@@ -2,6 +2,7 @@ import {useCallback, useEffect, useState} from 'react';
 import {
   ContentPost,
   ContentStatus,
+  DataOrigin,
   DivoAppState,
   TeamRole,
   Branch,
@@ -294,6 +295,69 @@ export default function App() {
     }));
   };
 
+  const handleApplyLocalConnectorData = (
+    patch: Partial<DivoAppState>,
+    sourceUpdates?: Array<{
+      id: string;
+      origin: DataOrigin;
+      count: number;
+      fileName?: string;
+    }>
+  ) => {
+    const now = new Date().toISOString();
+    applyLocalMutation((prev) => {
+      let nextCampaigns = prev.campaigns;
+      if (patch.campaigns && patch.campaigns.length > 0) {
+        const updatedChannels = new Set(patch.campaigns.map((c) => c.channel));
+        nextCampaigns = [
+          ...patch.campaigns,
+          ...prev.campaigns.filter((c) => !updatedChannels.has(c.channel)),
+        ];
+      }
+
+      const nextSources = {...prev.sources};
+      if (sourceUpdates) {
+        for (const su of sourceUpdates) {
+          if (nextSources[su.id]) {
+            nextSources[su.id] = {
+              ...nextSources[su.id],
+              origin: su.origin,
+              lastUpdatedAt: now,
+              recordCount: su.count,
+              fileName: su.fileName,
+              error: undefined,
+            };
+          }
+        }
+      }
+
+      return {
+        ...prev,
+        ...patch,
+        campaigns: nextCampaigns,
+        sources: nextSources,
+      };
+    });
+  };
+
+  const handleResetExamples = async () => {
+    try {
+      const resp = await fetch('/api/reset-examples', {method: 'POST'});
+      if (resp.ok && (resp.headers.get('content-type') || '').includes('application/json')) {
+        await fetchState();
+        return;
+      }
+    } catch {
+      // fall through
+    }
+    const seed = createInitialSeedState();
+    applyLocalMutation((prev) => ({
+      ...seed,
+      posts: prev.posts,
+      manualEntries: prev.manualEntries,
+    }));
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF9F7] text-[#111111]">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
@@ -444,9 +508,9 @@ export default function App() {
         )}
 
         {!loading && serverOfflineNotice && (
-          <div className="mb-5 bg-[#FDF7F6] border border-[#C94A38]/40 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#B53726]">
+          <div className="mb-5 bg-[#FAF9F7] border border-[#E5E0D8] rounded-xl px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#5C5953]">
             <span>
-              No se pudo conectar con el servidor compartido en este momento. Estás viendo una copia local temporal.
+              Modo vista previa local: las conexiones en vivo funcionan directo desde tu navegador y tus cambios se guardan localmente.
             </span>
             <button
               type="button"
@@ -454,9 +518,9 @@ export default function App() {
                 setLoading(true);
                 fetchState(0);
               }}
-              className="px-3 py-1.5 font-medium bg-[#111111] text-white rounded-lg hover:bg-[#2B2926] whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3 py-1 font-medium border border-[#E5E0D8] bg-white text-[#111111] rounded-lg hover:border-[#B08A38] whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Reintentar conexión
+              Reintentar servidor
             </button>
           </div>
         )}
@@ -530,6 +594,8 @@ export default function App() {
             onChangeWindsorApiKey={setWindsorApiKey}
             onClose={() => setSourcesOpen(false)}
             onRefreshState={fetchState}
+            onApplyLocalData={handleApplyLocalConnectorData}
+            onResetExamples={handleResetExamples}
           />
         </>
       )}

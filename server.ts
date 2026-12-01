@@ -924,7 +924,8 @@ async function startServer(): Promise<void> {
     method: string,
     params: Record<string, unknown>,
     sessionId?: string | null,
-    isNotification = false
+    isNotification = false,
+    authMode: 'bearer' | 'x-api-key' = 'bearer'
   ): Promise<{
     ok: boolean;
     status: number;
@@ -932,14 +933,19 @@ async function startServer(): Promise<void> {
     result?: unknown;
     error?: string;
   }> {
+    const cleanToken = token.replace(/^Bearer\s+/i, '').trim();
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 20000);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
-        Authorization: `Bearer ${token}`,
       };
+      if (authMode === 'x-api-key') {
+        headers['x-api-key'] = cleanToken;
+      } else {
+        headers.Authorization = `Bearer ${cleanToken}`;
+      }
       if (sessionId) {
         headers['mcp-session-id'] = sessionId;
       }
@@ -965,8 +971,8 @@ async function startServer(): Promise<void> {
           sessionId: nextSessionId,
           error:
             resp.status === 401 || resp.status === 403
-              ? 'Token de Master Metrics inválido o vencido. Revisá tu credencial.'
-              : `Master Metrics respondió HTTP ${resp.status}: ${text.slice(0, 240)}`,
+              ? 'Token de Master Metrics inválido o vencido. Revisá tu credencial en Master Metrics.'
+              : `Master Metrics respondió HTTP ${resp.status}: ${text.slice(0, 200)}`,
         };
       }
 
@@ -974,7 +980,7 @@ async function startServer(): Promise<void> {
         return {ok: true, status: resp.status, sessionId: nextSessionId, result: null};
       }
 
-      // Parse either plain JSON or SSE "data: {...}" lines
+      // Parse either plain JSON or SSE "data: {...}" lines safely
       let parsed: Record<string, unknown> | null = null;
       const contentType = resp.headers.get('content-type') || '';
       if (contentType.includes('text/event-stream') || text.startsWith('event:') || text.startsWith('data:')) {
@@ -995,10 +1001,28 @@ async function startServer(): Promise<void> {
           }
         }
       } else {
-        parsed = JSON.parse(text) as Record<string, unknown>;
+        try {
+          parsed = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          return {
+            ok: false,
+            status: 502,
+            sessionId: nextSessionId,
+            error: `Master Metrics devolvió una respuesta que no es JSON (HTTP ${resp.status}): "${text.slice(0, 140)}"`,
+          };
+        }
       }
 
-      if (parsed && parsed.error && typeof parsed.error === 'object') {
+      if (!parsed) {
+        return {
+          ok: false,
+          status: 502,
+          sessionId: nextSessionId,
+          error: `No se pudo interpretar la respuesta de Master Metrics (HTTP ${resp.status}).`,
+        };
+      }
+
+      if (parsed.error && typeof parsed.error === 'object') {
         const errObj = parsed.error as {message?: string};
         return {
           ok: false,
@@ -1012,7 +1036,7 @@ async function startServer(): Promise<void> {
         ok: true,
         status: resp.status,
         sessionId: nextSessionId,
-        result: parsed ? parsed.result : text,
+        result: parsed.result,
       };
     } catch (err) {
       return {
@@ -1026,18 +1050,60 @@ async function startServer(): Promise<void> {
   }
 
   async function initMasterMetricsSession(token: string) {
-    const init = await callMasterMetricsRpc(token, 'initialize', {
-      protocolVersion: '2024-11-05',
-      capabilities: {},
-      clientInfo: {name: 'divo-marketing-hub', version: '1.0.0'},
-    });
+    let authMode: 'bearer' | 'x-api-key' = 'bearer';
+    let init = await callMasterMetricsRpc(
+      token,
+      'initialize',
+      {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: {name: 'divo-marketing-hub', version: '1.0.0'},
+      },
+      null,
+      false,
+      authMode
+    );
+
+    if (!init.ok && (init.status === 401 || init.status === 403)) {
+      const retryApiKey = await callMasterMetricsRpc(
+        token,
+        'initialize',
+        {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: {name: 'divo-marketing-hub', version: '1.0.0'},
+        },
+        null,
+        false,
+        'x-api-key'
+      );
+      if (retryApiKey.ok) {
+        init = retryApiKey;
+        authMode = 'x-api-key';
+      }
+    }
+
     if (!init.ok) return {ok: false as const, status: init.status, error: init.error};
 
     if (init.sessionId) {
-      await callMasterMetricsRpc(token, 'notifications/initialized', {}, init.sessionId, true);
+      await callMasterMetricsRpc(
+        token,
+        'notifications/initialized',
+        {},
+        init.sessionId,
+        true,
+        authMode
+      ).catch(() => null);
     }
 
-    const toolsRes = await callMasterMetricsRpc(token, 'tools/list', {}, init.sessionId);
+    const toolsRes = await callMasterMetricsRpc(
+      token,
+      'tools/list',
+      {},
+      init.sessionId,
+      false,
+      authMode
+    );
     if (!toolsRes.ok) {
       return {ok: false as const, status: toolsRes.status, error: toolsRes.error};
     }
@@ -1048,6 +1114,7 @@ async function startServer(): Promise<void> {
     return {
       ok: true as const,
       sessionId: init.sessionId || null,
+      authMode,
       tools: Array.isArray(resultObj.tools) ? resultObj.tools : [],
     };
   }
@@ -1166,7 +1233,9 @@ async function startServer(): Promise<void> {
         name: toolName,
         arguments: body.args && typeof body.args === 'object' ? body.args : {},
       },
-      session.sessionId
+      session.sessionId,
+      false,
+      session.authMode
     );
 
     if (!callRes.ok) {

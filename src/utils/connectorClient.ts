@@ -101,13 +101,25 @@ async function directMasterMetricsRpc(
   method: string,
   params: Record<string, unknown>,
   sessionId?: string | null,
-  isNotification = false
-): Promise<{ok: boolean; sessionId: string | null; result?: unknown; error?: string}> {
+  isNotification = false,
+  authMode: 'bearer' | 'x-api-key' = 'bearer'
+): Promise<{
+  ok: boolean;
+  status: number;
+  sessionId: string | null;
+  result?: unknown;
+  error?: string;
+}> {
+  const cleanToken = token.replace(/^Bearer\s+/i, '').trim();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
-    Authorization: `Bearer ${token}`,
   };
+  if (authMode === 'x-api-key') {
+    headers['x-api-key'] = cleanToken;
+  } else {
+    headers.Authorization = `Bearer ${cleanToken}`;
+  }
   if (sessionId) headers['mcp-session-id'] = sessionId;
 
   const body = isNotification
@@ -126,16 +138,17 @@ async function directMasterMetricsRpc(
   if (!resp.ok) {
     return {
       ok: false,
+      status: resp.status,
       sessionId: nextSid,
       error:
         resp.status === 401 || resp.status === 403
-          ? 'Token de Master Metrics inválido o vencido.'
+          ? 'Token de Master Metrics inválido o vencido. Revisá tu credencial.'
           : `Master Metrics respondió HTTP ${resp.status}: ${text.slice(0, 200)}`,
     };
   }
 
   if (isNotification || !text.trim()) {
-    return {ok: true, sessionId: nextSid, result: null};
+    return {ok: true, status: resp.status, sessionId: nextSid, result: null};
   }
 
   let parsed: Record<string, unknown> | null = null;
@@ -161,20 +174,90 @@ async function directMasterMetricsRpc(
     try {
       parsed = JSON.parse(text) as Record<string, unknown>;
     } catch {
-      parsed = null;
+      return {
+        ok: false,
+        status: 502,
+        sessionId: nextSid,
+        error: `Master Metrics devolvió un formato inesperado (HTTP ${resp.status}): "${text.slice(0, 140)}"`,
+      };
     }
   }
 
-  if (parsed && parsed.error && typeof parsed.error === 'object') {
+  if (!parsed) {
+    return {
+      ok: false,
+      status: 502,
+      sessionId: nextSid,
+      error: `No se pudo interpretar la respuesta de Master Metrics (HTTP ${resp.status}).`,
+    };
+  }
+
+  if (parsed.error && typeof parsed.error === 'object') {
     const e = parsed.error as {message?: string};
     return {
       ok: false,
+      status: 400,
       sessionId: nextSid,
       error: e.message || 'Error en llamada MCP de Master Metrics.',
     };
   }
 
-  return {ok: true, sessionId: nextSid, result: parsed ? parsed.result : text};
+  return {ok: true, status: resp.status, sessionId: nextSid, result: parsed.result};
+}
+
+async function initDirectMasterMetrics(token: string): Promise<{
+  ok: boolean;
+  sessionId: string | null;
+  authMode: 'bearer' | 'x-api-key';
+  error?: string;
+}> {
+  let authMode: 'bearer' | 'x-api-key' = 'bearer';
+  let init = await directMasterMetricsRpc(
+    token,
+    'initialize',
+    {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: {name: 'divo-marketing-hub', version: '1.0.0'},
+    },
+    null,
+    false,
+    authMode
+  );
+
+  if (!init.ok && (init.status === 401 || init.status === 403)) {
+    const retry = await directMasterMetricsRpc(
+      token,
+      'initialize',
+      {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: {name: 'divo-marketing-hub', version: '1.0.0'},
+      },
+      null,
+      false,
+      'x-api-key'
+    );
+    if (retry.ok) {
+      init = retry;
+      authMode = 'x-api-key';
+    }
+  }
+
+  if (!init.ok) {
+    return {ok: false, sessionId: init.sessionId, authMode, error: init.error};
+  }
+  if (init.sessionId) {
+    await directMasterMetricsRpc(
+      token,
+      'notifications/initialized',
+      {},
+      init.sessionId,
+      true,
+      authMode
+    ).catch(() => null);
+  }
+  return {ok: true, sessionId: init.sessionId, authMode};
 }
 
 function extractMcpRows(result: unknown): Array<Record<string, unknown>> {
@@ -290,7 +373,7 @@ export async function inspectMasterMetrics(token: string): Promise<{
   tools: MasterMetricsToolInfo[];
   viaDirect: boolean;
 }> {
-  // Try backend proxy first
+  let backendConfirmed = false;
   try {
     const resp = await fetch('/api/mastermetrics/inspect', {
       method: 'POST',
@@ -302,6 +385,7 @@ export async function inspectMasterMetrics(token: string): Promise<{
     });
     const parsed = await tryParseJsonResponse(resp);
     if (!parsed.isBackendMissing) {
+      backendConfirmed = true;
       if (!resp.ok) {
         throw new Error(String(parsed.data?.error || 'Error conectando con Master Metrics.'));
       }
@@ -311,27 +395,25 @@ export async function inspectMasterMetrics(token: string): Promise<{
       };
     }
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('Failed to fetch')) {
-      throw err;
-    }
+    if (backendConfirmed) throw err;
   }
 
-  // Fallback: direct browser call to Master Metrics MCP (CORS enabled)
+  // Fallback: direct browser call to Master Metrics MCP
   if (!token.trim()) {
     throw new Error('Ingresá tu API Key / Token Bearer de Master Metrics para inspeccionar.');
   }
-  const init = await directMasterMetricsRpc(token.trim(), 'initialize', {
-    protocolVersion: '2024-11-05',
-    capabilities: {},
-    clientInfo: {name: 'divo-marketing-hub', version: '1.0.0'},
-  });
+  const init = await initDirectMasterMetrics(token.trim());
   if (!init.ok) {
     throw new Error(init.error || 'No se pudo inicializar sesión con Master Metrics.');
   }
-  if (init.sessionId) {
-    await directMasterMetricsRpc(token.trim(), 'notifications/initialized', {}, init.sessionId, true);
-  }
-  const listRes = await directMasterMetricsRpc(token.trim(), 'tools/list', {}, init.sessionId);
+  const listRes = await directMasterMetricsRpc(
+    token.trim(),
+    'tools/list',
+    {},
+    init.sessionId,
+    false,
+    init.authMode
+  );
   if (!listRes.ok) {
     throw new Error(listRes.error || 'No se pudieron listar las herramientas de Master Metrics.');
   }
@@ -358,6 +440,7 @@ export async function callMasterMetrics(params: {
 }> {
   const {token, toolName, args, targetChannel} = params;
 
+  let backendConfirmed = false;
   try {
     const resp = await fetch('/api/mastermetrics/call', {
       method: 'POST',
@@ -369,6 +452,7 @@ export async function callMasterMetrics(params: {
     });
     const parsed = await tryParseJsonResponse(resp);
     if (!parsed.isBackendMissing) {
+      backendConfirmed = true;
       if (!resp.ok) {
         throw new Error(String(parsed.data?.error || 'Error ejecutando Master Metrics.'));
       }
@@ -382,29 +466,22 @@ export async function callMasterMetrics(params: {
       };
     }
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('Failed to fetch')) {
-      throw err;
-    }
+    if (backendConfirmed) throw err;
   }
 
   // Fallback direct browser MCP call
   if (!token.trim()) {
     throw new Error('Ingresá tu API Key / Token Bearer de Master Metrics.');
   }
-  const init = await directMasterMetricsRpc(token.trim(), 'initialize', {
-    protocolVersion: '2024-11-05',
-    capabilities: {},
-    clientInfo: {name: 'divo-marketing-hub', version: '1.0.0'},
-  });
+  const init = await initDirectMasterMetrics(token.trim());
   if (!init.ok) throw new Error(init.error || 'Error inicializando Master Metrics.');
-  if (init.sessionId) {
-    await directMasterMetricsRpc(token.trim(), 'notifications/initialized', {}, init.sessionId, true);
-  }
   const callRes = await directMasterMetricsRpc(
     token.trim(),
     'tools/call',
     {name: toolName, arguments: args},
-    init.sessionId
+    init.sessionId,
+    false,
+    init.authMode
   );
   if (!callRes.ok) throw new Error(callRes.error || 'Error consultando Master Metrics.');
 
@@ -440,12 +517,14 @@ export async function inspectWindsorFields(
   apiKey: string,
   connector: WindsorConnectorId
 ): Promise<{discoveredFields: string[]; viaDirect: boolean}> {
+  let backendConfirmed = false;
   try {
     const resp = await fetch(`/api/windsor/fields?connector=${connector}`, {
       headers: apiKey ? {'x-windsor-api-key': apiKey} : {},
     });
     const parsed = await tryParseJsonResponse(resp);
     if (!parsed.isBackendMissing) {
+      backendConfirmed = true;
       if (!resp.ok) {
         throw new Error(String(parsed.data?.error || 'Error inspeccionando Windsor.ai.'));
       }
@@ -455,9 +534,7 @@ export async function inspectWindsorFields(
       };
     }
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('Failed to fetch')) {
-      throw err;
-    }
+    if (backendConfirmed) throw err;
   }
 
   if (!apiKey.trim()) {
@@ -496,6 +573,7 @@ export async function syncWindsorConnectors(params: {
 }> {
   const {apiKey, connectors, datePreset} = params;
 
+  let backendConfirmed = false;
   try {
     const resp = await fetch('/api/windsor/sync', {
       method: 'POST',
@@ -507,6 +585,7 @@ export async function syncWindsorConnectors(params: {
     });
     const parsed = await tryParseJsonResponse(resp);
     if (!parsed.isBackendMissing) {
+      backendConfirmed = true;
       if (!resp.ok) {
         throw new Error(String(parsed.data?.error || 'Error sincronizando con Windsor.ai.'));
       }
@@ -524,9 +603,7 @@ export async function syncWindsorConnectors(params: {
       };
     }
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('Failed to fetch')) {
-      throw err;
-    }
+    if (backendConfirmed) throw err;
   }
 
   // Fallback direct browser Windsor.ai sync
@@ -654,6 +731,7 @@ export async function importAdsRowsClient(params: {
   rows: ParsedImportRow[];
 }): Promise<{importedCount: number; viaDirect: boolean; mappedCampaigns?: AdCampaignRow[]}> {
   const {channel, fileName, rows} = params;
+  let backendConfirmed = false;
   try {
     const resp = await fetch('/api/import-ads', {
       method: 'POST',
@@ -662,15 +740,14 @@ export async function importAdsRowsClient(params: {
     });
     const parsed = await tryParseJsonResponse(resp);
     if (!parsed.isBackendMissing) {
+      backendConfirmed = true;
       if (!resp.ok) {
         throw new Error(String(parsed.data?.error || 'Error importando datos.'));
       }
       return {importedCount: Number(parsed.data?.importedCount || rows.length), viaDirect: false};
     }
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('Failed to fetch')) {
-      throw err;
-    }
+    if (backendConfirmed) throw err;
   }
 
   const mappedCampaigns: AdCampaignRow[] = rows.map((r, i) => ({

@@ -49,6 +49,15 @@ function writeLocalFallbackState(next: DivoAppState): void {
   }
 }
 
+async function readJsonSafe(resp: Response): Promise<Record<string, unknown> | null> {
+  const text = await resp.text();
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [state, setState] = useState<DivoAppState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -132,9 +141,12 @@ export default function App() {
       if (!contentType.includes('application/json')) {
         throw new Error('offline');
       }
-      const json = await resp.json();
+      const json = await readJsonSafe(resp);
+      if (!json) {
+        throw new Error('offline');
+      }
       if (!resp.ok) {
-        throw new Error(json.error || 'No se pudo guardar la publicación.');
+        throw new Error(String(json.error || 'No se pudo guardar la publicación.'));
       }
       await fetchState();
     } catch (err) {
@@ -231,10 +243,12 @@ export default function App() {
       });
       const contentType = resp.headers.get('content-type') || '';
       if (contentType.includes('application/json')) {
-        const json = await resp.json();
-        if (!resp.ok) throw new Error(json.error || 'Error guardando carga semanal.');
-        await fetchState();
-        return;
+        const json = await readJsonSafe(resp);
+        if (json) {
+          if (!resp.ok) throw new Error(String(json.error || 'Error guardando carga semanal.'));
+          await fetchState();
+          return;
+        }
       }
     } catch (err) {
       if (err instanceof Error && !err.message.includes('Failed to fetch')) {
